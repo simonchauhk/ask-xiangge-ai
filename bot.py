@@ -73,7 +73,7 @@ def get_storage_path(filename):
 
 CONSENT_FILE = get_storage_path("consent.json")
 USAGE_FILE = get_storage_path("usage.json")
-log.info(f"V15 Storage: {CONSENT_FILE} / {USAGE_FILE} DR_CHOW_IDS={DR_CHOW_USER_IDS}")
+log.info(f"V15 Storage: {CONSENT_FILE} / {USAGE_FILE}")
 
 consented = {}
 usage = {}
@@ -239,68 +239,127 @@ def apply_safety_filter(text):
         text = text.replace(bad, good)
     return text
 
-async def answer_question(message, question, uid, unlimited=False):
-    if unlimited:
-        log.info(f"V15 UNLIMITED user {uid} - no counting")
-        used = 0
-        remaining = 999
-        footer = "\n\n---\n[周博士專用 - 無限測試 | 唔計數]"
-    else:
-        used = usage.get(uid, 0) + 1
-        usage[uid] = used
-        save_usage()
-        remaining = max(0, 10 - used)
-        footer = f"\n\n---\n[綠芽同修 | 本月已用 {used}/10條, 剩 {remaining}條]"
+
+# V16: Discord 429 防護 - 發送失敗退避 retry, typing 已移除
+RETRY_BACKOFF_SECONDS = [300, 900, 1800]
+in_flight_message_ids = set()
+
+def _retry_after_seconds(exc):
+    val = getattr(exc, "retry_after", None)
+    if val:
+        try:
+            return float(val)
+        except Exception:
+            pass
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None) or {}
     try:
-        async with message.channel.typing():
-            if not GEMINI_KEY:
-                await message.reply("祥哥而家連唔到個腦 (Gemini Key 未設定)，等陣再試下啦。")
-                return
-            kb = find_relevant_chunks(question, top_n=3)
-            if not kb:
-                kb = "\n\n".join(chunks[:2]) if chunks else ""
-            prompt = SYSTEM_PROMPT + "\n\n[Book Knowledge]\n" + kb + "\n\n[Question]\n" + question + "\n\nPlease reply in Cantonese Traditional Chinese, 1-on-1 to this one user, following HK law guardrails:"
-            log.info(f"Prompt length {len(prompt)} chars, calling Gemini via REST... unlimited={unlimited}")
-            answer = ""
-            last_err = None
-            for model in ["gemini-3.5-flash-lite", "gemini-2.0-flash", "gemini-3.8-flash"]:
-                for attempt in range(2):
-                    try:
-                        answer = await asyncio.to_thread(call_gemini_rest, prompt, model)
-                        if answer and answer.strip():
-                            log.info(f"Gemini {model} answered, {len(answer)} chars")
-                            break
-                    except Exception as e_g:
-                        last_err = e_g
-                        log.error(f"Gemini {model} attempt {attempt+1} failed: {e_g}")
-                        if "404" in str(e_g) or "NOT_FOUND" in str(e_g):
-                            break
-                        await asyncio.sleep(2)
-                        continue
-                if answer and answer.strip():
-                    break
-            if not answer or not answer.strip():
-                log.error("All Gemini models failed")
-                await message.reply(f"祥哥諗緊嘢嗰陣出咗少少問題：{last_err}，你等陣再問多次啦。")
-                return
-            answer = answer.strip()
-            answer = apply_safety_filter(answer)
-            full = answer + footer + SHORT_DISCLAIMER
-            chunks_out = [full[i:i+1900] for i in range(0, len(full), 1900)]
-            await message.reply(chunks_out[0])
-            for extra in chunks_out[1:]:
-                await message.channel.send(extra)
-            log.info("Reply sent successfully")
+        header_val = headers.get("Retry-After") or headers.get("retry-after")
+    except Exception:
+        header_val = None
+    if header_val:
+        try:
+            return float(header_val)
+        except Exception:
+            return None
+    return None
+
+async def safe_send(factory, description):
+    """Send via factory() (fresh awaitable each attempt). Retry only on Discord 429.
+    Returns the sent message, or None if it ultimately failed."""
+    for attempt in range(len(RETRY_BACKOFF_SECONDS) + 1):
+        try:
+            return await factory()
+        except discord.RateLimited as e:
+            wait = _retry_after_seconds(e)
+            last = e
+        except discord.HTTPException as e:
+            if getattr(e, "status", None) != 429:
+                log.error(f"safe_send {description} failed (no retry): {type(e).__name__}: {e}")
+                return None
+            wait = _retry_after_seconds(e)
+            last = e
+        except Exception as e:
+            log.error(f"safe_send {description} failed (no retry): {type(e).__name__}: {e}")
+            return None
+        if attempt >= len(RETRY_BACKOFF_SECONDS):
+            log.error(f"safe_send {description} gave up after 429 retries: {last}")
+            return None
+        if not wait or wait <= 0:
+            wait = RETRY_BACKOFF_SECONDS[attempt]
+        elif "global" in str(last).lower():
+            # Global block: retrying early can extend it, enforce minimum backoff
+            wait = max(wait, RETRY_BACKOFF_SECONDS[attempt])
+        log.warning(f"Discord 429 on {description}, attempt {attempt + 1}, waiting {wait:.0f}s before retry")
+        await asyncio.sleep(wait)
+    return None
+
+async def answer_question(message, question, uid, unlimited=False):
+    msg_id = getattr(message, "id", None)
+    if msg_id in in_flight_message_ids:
+        log.info(f"Duplicate answer request for message {msg_id}, skipping")
+        return
+    in_flight_message_ids.add(msg_id)
+    try:
+        if unlimited:
+            log.info(f"V15 UNLIMITED user {uid} - no counting")
+            footer = "\n\n---\n[周博士專用 - 無限測試 | 唔計數]"
+        else:
+            used = usage.get(uid, 0) + 1
+            remaining = max(0, 10 - used)
+            footer = f"\n\n---\n[綠芽同修 | 本月已用 {used}/10條, 剩 {remaining}條]"
+        if not GEMINI_KEY:
+            await safe_send(lambda: message.reply("祥哥而家連唔到個腦 (Gemini Key 未設定)，等陣再試下啦。"), "no-key reply")
+            return
+        kb = find_relevant_chunks(question, top_n=3)
+        if not kb:
+            kb = "\n\n".join(chunks[:2]) if chunks else ""
+        prompt = SYSTEM_PROMPT + "\n\n[Book Knowledge]\n" + kb + "\n\n[Question]\n" + question + "\n\nPlease reply in Cantonese Traditional Chinese, 1-on-1 to this one user, following HK law guardrails:"
+        log.info(f"Prompt length {len(prompt)} chars, calling Gemini via REST... unlimited={unlimited}")
+        answer = ""
+        last_err = None
+        for model in ["gemini-3.5-flash-lite", "gemini-2.0-flash", "gemini-3.8-flash"]:
+            for attempt in range(2):
+                try:
+                    answer = await asyncio.to_thread(call_gemini_rest, prompt, model)
+                    if answer and answer.strip():
+                        log.info(f"Gemini {model} answered, {len(answer)} chars")
+                        break
+                except Exception as e_g:
+                    last_err = e_g
+                    log.error(f"Gemini {model} attempt {attempt+1} failed: {e_g}")
+                    if "404" in str(e_g) or "NOT_FOUND" in str(e_g):
+                        break
+                    await asyncio.sleep(2)
+                    continue
+            if answer and answer.strip():
+                break
+        if not answer or not answer.strip():
+            log.error("All Gemini models failed")
+            await safe_send(lambda: message.reply(f"祥哥諗緊嘢嗰陣出咗少少問題：{last_err}，你等陣再問多次啦。"), "gemini-error reply")
+            return
+        answer = apply_safety_filter(answer.strip())
+        full = answer + footer + SHORT_DISCLAIMER
+        chunks_out = [full[i:i+1900] for i in range(0, len(full), 1900)]
+        sent = await safe_send(lambda: message.reply(chunks_out[0]), "answer reply")
+        if sent is None:
+            log.error("Answer could not be delivered, usage not charged")
+            return
+        if not unlimited:
+            usage[uid] = usage.get(uid, 0) + 1
+            save_usage()
+        for extra in chunks_out[1:]:
+            await safe_send(lambda extra=extra: message.channel.send(extra), "answer continuation")
+        log.info("Reply sent successfully")
     except Exception as e:
         log.error(f"answer_question ERROR: {type(e).__name__}: {e}", exc_info=True)
-        try:
-            await message.reply(f"祥哥諗緊嘢嗰陣出咗少少問題：{type(e).__name__}，你等陣再問多次啦。")
-        except Exception as e2:
-            log.error(f"Failed to send error reply: {e2}")
+        await safe_send(lambda: message.reply(f"祥哥諗緊嘢嗰陣出咗少少問題：{type(e).__name__}，你等陣再問多次啦。"), "error reply")
+    finally:
+        in_flight_message_ids.discard(msg_id)
 
 @client.event
 async def on_ready():
-    log.info(f"V15 Logged in as {client.user} - READY - DR_CHOW_IDS={DR_CHOW_USER_IDS}")
+    log.info(f"V15 Logged in as {client.user} - READY")
     try:
         await client.change_presence(activity=discord.Activity(type=discord.ActivityType.listening, name="member questions"))
     except Exception as e:
@@ -326,14 +385,14 @@ async def on_message(message):
         consented[uid] = {"name": str(message.author), "time": datetime.now().isoformat(), "via": "discord-agree", "unlimited": unlimited}
         save_consent()
         log.info(f"User {message.author} consented, unlimited={unlimited}, answering pending: {pending_q[:50]}")
-        await message.reply("多謝你同意，已經記低咗，之後唔使再簽。以後每次我只會寫一句短嘅【食生分享，非醫療建議】。而家答返你頭先嗰條問題：")
+        await safe_send(lambda: message.reply("多謝你同意，已經記低咗，之後唔使再簽。以後每次我只會寫一句短嘅【食生分享，非醫療建議】。而家答返你頭先嗰條問題："), "consent reply")
         await answer_question(message, pending_q, uid, unlimited=unlimited)
         return
     if content in ["同意", "同意！", "同意。", "agree", "Agree", "✅"]:
         if uid not in consented:
             consented[uid] = {"name": str(message.author), "time": datetime.now().isoformat(), "via": "discord-agree", "unlimited": unlimited}
             save_consent()
-            await message.reply("多謝你同意，已經記低咗，之後你直接 @我 問問題就得。")
+            await safe_send(lambda: message.reply("多謝你同意，已經記低咗，之後你直接 @我 問問題就得。"), "consent reply")
         return
     if client.user not in message.mentions:
         return
@@ -345,7 +404,9 @@ async def on_message(message):
     if uid not in consented:
         pending_questions[uid] = question
         log.info(f"User {message.author} not yet consented, asking for consent unlimited={unlimited}")
-        sent = await message.reply(CONSENT_TEXT)
+        sent = await safe_send(lambda: message.reply(CONSENT_TEXT), "consent text")
+        if sent is None:
+            return
         try:
             await sent.add_reaction("✅")
         except Exception as e:
@@ -368,7 +429,7 @@ async def on_reaction_add(reaction, user):
         save_consent()
         log.info(f"User {user} consented via reaction unlimited={unlimited}")
         try:
-            await reaction.message.channel.send(f"<@{uid}> 多謝你同意，已經記低咗，而家答返你頭先嗰條問題：")
+            await safe_send(lambda: reaction.message.channel.send(f"<@{uid}> 多謝你同意，已經記低咗，而家答返你頭先嗰條問題："), "reaction consent reply")
             await answer_question(reaction.message, pending_q, uid, unlimited=unlimited)
         except Exception as e:
             log.error(f"Reaction consent answer failed: {e}")
